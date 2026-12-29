@@ -1,6 +1,7 @@
 import type { App } from "obsidian";
 import { CodeBlockContext } from "./selectionStore";
 import type { DocumentContextItem } from "./documentContext/types";
+import type { ContextImagePart } from "./imageContext";
 import { appendAILog } from "./memory/aiLogger";
 import {
 	isNodeRequestAvailable,
@@ -17,9 +18,29 @@ export interface AIStreamCallbacks {
 	onComplete: () => void;
 }
 
+export type AIMessageContentPart =
+	| { type: 'text'; text: string }
+	| { type: 'image_url'; image_url: { url: string } };
+
 export interface AIMessage {
 	role: 'user' | 'assistant' | 'system';
-	content: string;
+	content: string | AIMessageContentPart[];
+}
+
+/** 日志里不能落 base64，把图片分片替换成占位文本。 */
+function sanitizeMessagesForLog(messages: AIMessage[]): AIMessage[] {
+	return messages.map((message) => {
+		if (typeof message.content === 'string') {
+			return message;
+		}
+
+		return {
+			role: message.role,
+			content: message.content.map((part) =>
+				part.type === 'text' ? part : { type: 'text' as const, text: '[image data omitted]' }
+			),
+		};
+	});
 }
 
 // 将用户主动选中的代码块上下文整理成一段可直接注入 system prompt 的文本。
@@ -144,7 +165,8 @@ export async function streamDashScope(
 	soulPrompt?: string,
 	conversationHistory?: AIMessage[],
 	memoryContext?: string,
-	disableTlsVerify?: boolean
+	disableTlsVerify?: boolean,
+	images?: ContextImagePart[]
 ) {
 	if (!apiKey) {
 		callbacks.onError(new Error("API Key 尚未配置，请在设置中配置。"));
@@ -209,8 +231,23 @@ export async function streamDashScope(
 		requestMessages.push(
 			{ role: 'system', content: systemPrompt },
 			...(conversationHistory ?? []),
-			{ role: 'user', content: query }
 		);
+
+		// 文档上下文里内嵌的图片以多模态 content parts 发送：先给出问题，再逐张附图，
+		// 每张图前补一行说明，方便模型把图片和正文里的 ![[...]] 位置对应起来。
+		if (images && images.length > 0) {
+			const userParts: AIMessageContentPart[] = [{ type: 'text', text: query }];
+			images.forEach((image, index) => {
+				userParts.push({ type: 'text', text: `[图片 ${index + 1}: ${image.name}]` });
+				userParts.push({
+					type: 'image_url',
+					image_url: { url: `data:${image.mime};base64,${image.data}` },
+				});
+			});
+			requestMessages.push({ role: 'user', content: userParts });
+		} else {
+			requestMessages.push({ role: 'user', content: query });
+		}
 
 		// 端点规范化：设置里可能只填了 base URL（如 .../v1），这里自动补全 /chat/completions。
 		const endpoint = resolveChatEndpoint(resolvedBaseUrl);
@@ -313,7 +350,8 @@ export async function streamDashScope(
 				enableThinking,
 				activeContextCount: activeContexts.length,
 				documentContextCount: documentContexts.length,
-				messages: requestMessages,
+				imageCount: images?.length ?? 0,
+				messages: sanitizeMessagesForLog(requestMessages),
 			},
 			response: {
 				reasoning: accumulatedReasoning,
@@ -335,7 +373,8 @@ export async function streamDashScope(
 				enableThinking,
 				activeContextCount: activeContexts.length,
 				documentContextCount: documentContexts.length,
-				messages: requestMessages,
+				imageCount: images?.length ?? 0,
+				messages: sanitizeMessagesForLog(requestMessages),
 			},
 			response: {
 				reasoning: accumulatedReasoning,

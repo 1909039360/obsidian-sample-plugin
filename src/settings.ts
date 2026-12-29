@@ -17,6 +17,8 @@ export interface MyPluginSettings {
 	aiModel: string;
 	/** 企业内网网关常用私有 CA，Node 不读系统证书库，需要显式关闭校验 */
 	disableTlsVerify: boolean;
+	/** 把文档上下文章节里内嵌的图片一起作为多模态输入发送 */
+	sendContextImages: boolean;
 	availableModels: string[];
 	customPrompts: string[];
 	
@@ -54,6 +56,7 @@ export const DEFAULT_SETTINGS: MyPluginSettings = {
 	aiBaseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions',
 	aiModel: 'deepseek-v4-flash',
 	disableTlsVerify: false,
+	sendContextImages: true,
 	availableModels: [
 		"qwen3.7-max-2026-05-17",
 		"qwen3.7-max-preview",
@@ -177,6 +180,16 @@ export class SampleSettingTab extends PluginSettingTab {
 				.setValue(this.plugin.settings.disableTlsVerify ?? false)
 				.onChange(async (value) => {
 					this.plugin.settings.disableTlsVerify = value;
+					await this.plugin.saveSettings();
+				}));
+
+		new Setting(containerEl)
+			.setName('随上下文发送图片')
+			.setDesc('开启后，文档上下文章节里内嵌的图片会转成 base64 一起发给模型（最多 6 张，单张不超过 4MB）。需要模型本身支持图片输入。')
+			.addToggle(toggle => toggle
+				.setValue(this.plugin.settings.sendContextImages ?? true)
+				.onChange(async (value) => {
+					this.plugin.settings.sendContextImages = value;
 					await this.plugin.saveSettings();
 				}));
 

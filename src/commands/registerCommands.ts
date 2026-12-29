@@ -4,6 +4,7 @@ import { streamDashScope } from "../ai";
 import { AI_TASK_VIEW_TYPE, AITaskView } from "../aiTaskView";
 import { mergeDocumentContexts, resolveDocumentContextsFromLine, stripDocumentMarkersFromText } from "../documentContext/navigation";
 import { DocumentContextStore } from "../documentContext/store";
+import { collectContextImages } from "../imageContext";
 import { MemoryManager } from "../memory/memoryManager";
 import { CodeBlockSelectionStore, createCodeBlockContext } from "../selectionStore";
 import { MyPluginSettings } from "../settings";
@@ -267,6 +268,11 @@ export function registerPluginCommands(plugin: CommandHost): void {
 			const hasExplicitDocContexts = documentContexts.length > 0;
 			const shouldPersistDocumentContexts = hasExplicitDocContexts;
 
+			// 章节里内嵌的图片只传路径给模型是没有意义的，这里读成 base64 作为多模态输入一起发送。
+			const contextImages = plugin.settings.sendContextImages
+				? (await collectContextImages(plugin.app, documentContexts)).images
+				: [];
+
 			// 将本次明确使用的文档上下文持久化，便于下次继续沿用或快捷跳转。
 			if (shouldPersistDocumentContexts && documentContexts.length > 0) {
 				plugin.documentContextStore.setSelectedItems(documentContexts);
@@ -309,6 +315,7 @@ export function registerPluginCommands(plugin: CommandHost): void {
 				activeSoulPromptName ? `>**Soul** \`${activeSoulPromptName}\`` : '',
 				`>**Memory** \`${memoryStatus}\``,
 				`>**Thinking** \`${enableThinking ? 'ON' : 'OFF'}\``,
+				contextImages.length > 0 ? `>**Images** \`${contextImages.length}\`` : '',
 			].filter(Boolean) as string[];
 			const metaBlock = `${metaParts.join('\n')}\n`;
 
@@ -468,7 +475,8 @@ export function registerPluginCommands(plugin: CommandHost): void {
 				plugin.settings.savedSoulPrompts?.find((prompt) => prompt.id === plugin.settings.activeSoulPromptId)?.content || "",
 				plugin.memoryManager.getConversationHistory(),
 				plugin.memoryManager.buildMemoryContext(),
-				plugin.settings.disableTlsVerify
+				plugin.settings.disableTlsVerify,
+				contextImages
 			);
 		},
 	});
