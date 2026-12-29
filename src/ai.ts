@@ -2,6 +2,13 @@ import type { App } from "obsidian";
 import { CodeBlockContext } from "./selectionStore";
 import type { DocumentContextItem } from "./documentContext/types";
 import { appendAILog } from "./memory/aiLogger";
+import {
+	isNodeRequestAvailable,
+	requestChatCompletionOnce,
+	requestChatCompletionStream,
+	resolveChatEndpoint,
+	shouldOmitModelField,
+} from "./aiTransport";
 
 export interface AIStreamCallbacks {
 	onReasoning: (chunk: string) => void;
@@ -136,7 +143,8 @@ export async function streamDashScope(
 	systemPromptTemplate?: string,
 	soulPrompt?: string,
 	conversationHistory?: AIMessage[],
-	memoryContext?: string
+	memoryContext?: string,
+	disableTlsVerify?: boolean
 ) {
 	if (!apiKey) {
 		callbacks.onError(new Error("API Key 尚未配置，请在设置中配置。"));
@@ -169,13 +177,13 @@ export async function streamDashScope(
 
 		// 如果调用方没有传自定义系统提示词，则使用一个最小默认模板。
 		let systemPrompt = systemPromptTemplate || "你是一个强大的 AI 助手。\n\n{{CONTEXT}}\n\n请回答用户的问题。要求：\n1. 返回的内容为 Markdown 格式\n2. 最大标题级别为3 (###)";
-		
+
 		// soulPrompt 用来补充回答风格，例如“用幽默语言回答”。
 		// 它不是独立 message，而是直接拼到 system prompt 末尾。
 		if (soulPrompt) {
 			systemPrompt += "\n\n" + soulPrompt;
 		}
-		
+
 		// 记忆上下文支持两种方式：
 		// - 推荐：模板里显式放置 {{MEMORY}}，由这里替换；
 		// - 兼容：模板未声明 {{MEMORY}} 时，直接追加到 system prompt 末尾。
@@ -204,14 +212,21 @@ export async function streamDashScope(
 			{ role: 'user', content: query }
 		);
 
+		// 端点规范化：设置里可能只填了 base URL（如 .../v1），这里自动补全 /chat/completions。
+		const endpoint = resolveChatEndpoint(resolvedBaseUrl);
+		// 企业网关把模型写在 URL 路径里时（.../model/<id>/v1），body 再传 model 会 404。
+		const omitModelField = shouldOmitModelField(endpoint);
+
 		// 构造请求体。
 		// 这三个 qwen3.7 模型仅接受 enable_thinking=true；当开关为 false 时必须省略该字段。
 		// 其它模型保持原有行为，按当前布尔值正常传递。
 		const requestBody: any = {
-			model: resolvedModel,
 			messages: requestMessages,
 			stream: true
 		};
+		if (!omitModelField) {
+			requestBody.model = resolvedModel;
+		}
 		if (thinkingOnlyTrueModels.has(resolvedModel)) {
 			if (enableThinking) {
 				requestBody.enable_thinking = true;
@@ -219,84 +234,73 @@ export async function streamDashScope(
 		} else {
 			requestBody.enable_thinking = enableThinking;
 		}
-		
+		const requestHeaders = {
+			'Content-Type': 'application/json',
+			'Authorization': `Bearer ${apiKey}`
+		};
 
-		// 使用浏览器原生 fetch 发起流式请求。
-		// 当前接口遵循 OpenAI-compatible 格式，因此 body 中使用 messages / stream / model 等字段。
-		const response = await window.fetch(resolvedBaseUrl, {
-			method: 'POST',
-			headers: {
-				'Content-Type': 'application/json',
-				'Authorization': `Bearer ${apiKey}`
-			},
-			body: JSON.stringify(requestBody)
-		});
-
-		if (!response.ok) {
-			let errorDetail = "";
-			try {
-				const errorJson = await response.json();
-				errorDetail = JSON.stringify(errorJson);
-			} catch (e) {
-				errorDetail = await response.text();
+		// 统一处理一条 delta，流式（SSE）与非流式（requestUrl 降级）共用同一套累积逻辑。
+		const applyDelta = (delta: { reasoning_content?: string | null; content?: string | null }) => {
+			// 某些模型会把“思考过程”放在 reasoning_content 字段里；
+			// 上层可以按需决定是否显示这部分内容。
+			if (delta.reasoning_content !== undefined && delta.reasoning_content !== null) {
+				accumulatedReasoning += delta.reasoning_content;
+				callbacks.onReasoning(delta.reasoning_content);
 			}
-			throw new Error(`API 请求失败: ${response.status} ${response.statusText} - ${errorDetail}`);
-		}
 
-		if (!response.body) {
-			throw new Error("响应没有 body 数据不合法");
-		}
+			// 正常回答正文通常在 content 字段里，直接回调给编辑器流式渲染。
+			if (delta.content !== undefined && delta.content !== null) {
+				accumulatedContent += delta.content;
+				callbacks.onContent(delta.content);
+			}
+		};
 
-		// 进入标准 SSE 读取流程：
-		// - reader 按字节流读取响应体
-		// - decoder 把 Uint8Array 解码成 UTF-8 文本
-		// - buffer 负责缓存未完整接收的一行，避免 JSON 被拆半时解析失败
-		const reader = response.body.getReader();
-		const decoder = new TextDecoder("utf-8");
-		let buffer = "";
+		if (isNodeRequestAvailable()) {
+			// 桌面端：用 Node http(s) 发请求，绕开浏览器 CORS 预检（企业内部网关通常不响应 OPTIONS），
+			// 同时保留 SSE 流式读取。
+			let buffer = "";
+			const stream = requestChatCompletionStream(
+				endpoint,
+				requestHeaders,
+				JSON.stringify(requestBody),
+				{ rejectUnauthorized: !disableTlsVerify }
+			);
+			await stream.onText((chunk) => {
+				// 追加本次收到的数据，并按换行拆分成若干 SSE 事件行。
+				buffer += chunk;
+				const lines = buffer.split('\n');
+				// 最后一项可能是不完整的一行，先缓存到下一轮继续拼接。
+				buffer = lines.pop() ?? "";
 
-		while (true) {
-			const { done, value } = await reader.read();
-			if (done) break;
+				for (const line of lines) {
+					const trimmedLine = line.trim();
+					// SSE 中只处理 data: 开头的行，其它空行或控制行直接跳过。
+					if (!trimmedLine || !trimmedLine.startsWith("data: ")) continue;
 
-			// 追加本次收到的数据，并按换行拆分成若干 SSE 事件行。
-			buffer += decoder.decode(value, { stream: true });
-			const lines = buffer.split('\n');
-			// 最后一项可能是不完整的一行，先缓存到下一轮继续拼接。
-			buffer = lines.pop() ?? "";
+					const dataStr = trimmedLine.slice("data: ".length);
+					// OpenAI-compatible 流的结束标记。
+					if (dataStr === "[DONE]") continue;
 
-			for (const line of lines) {
-				const trimmedLine = line.trim();
-				// SSE 中只处理 data: 开头的行，其它空行或控制行直接跳过。
-				if (!trimmedLine || !trimmedLine.startsWith("data: ")) continue;
-
-				const dataStr = trimmedLine.slice("data: ".length);
-				// OpenAI-compatible 流的结束标记。
-				if (dataStr === "[DONE]") continue;
-
-				try {
-					const data = JSON.parse(dataStr);
-					if (data.choices && data.choices.length > 0) {
-						const delta = data.choices[0].delta;
-						
-						// 某些模型会把“思考过程”放在 reasoning_content 字段里；
-						// 上层可以按需决定是否显示这部分内容。
-						if (delta.reasoning_content !== undefined && delta.reasoning_content !== null) {
-							accumulatedReasoning += delta.reasoning_content;
-							callbacks.onReasoning(delta.reasoning_content);
+					try {
+						const data = JSON.parse(dataStr);
+						const delta = data.choices?.[0]?.delta;
+						if (delta) {
+							applyDelta(delta);
 						}
-
-						// 正常回答正文通常在 content 字段里，直接回调给编辑器流式渲染。
-						if (delta.content !== undefined && delta.content !== null) {
-							accumulatedContent += delta.content;
-							callbacks.onContent(delta.content);
-						}
+					} catch (e) {
+						// 单条分片解析失败时不中断整次请求，避免某个脏分片导致整段回答丢失。
+						console.error("解析流式 JSON 数据失败", e, dataStr);
 					}
-				} catch (e) {
-					// 单条分片解析失败时不中断整次请求，避免某个脏分片导致整段回答丢失。
-					console.error("解析流式 JSON 数据失败", e, dataStr);
 				}
-			}
+			});
+		} else {
+			// 移动端：requestUrl 不受 CORS 限制，但不支持流式，这里降级为一次性返回。
+			const single = await requestChatCompletionOnce(
+				endpoint,
+				requestHeaders,
+				JSON.stringify({ ...requestBody, stream: false })
+			);
+			applyDelta({ reasoning_content: single.reasoning, content: single.content });
 		}
 
 		// 成功结束后，把请求参数和完整响应落日志，方便对照线上问题。
@@ -304,6 +308,7 @@ export async function streamDashScope(
 			source: "streamDashScope",
 			request: {
 				baseUrl: resolvedBaseUrl,
+				endpoint,
 				model: resolvedModel,
 				enableThinking,
 				activeContextCount: activeContexts.length,
@@ -325,6 +330,7 @@ export async function streamDashScope(
 			source: "streamDashScope",
 			request: {
 				baseUrl: resolvedBaseUrl,
+				endpoint: resolveChatEndpoint(resolvedBaseUrl),
 				model: resolvedModel,
 				enableThinking,
 				activeContextCount: activeContexts.length,

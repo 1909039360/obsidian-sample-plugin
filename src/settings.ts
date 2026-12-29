@@ -15,6 +15,8 @@ export interface MyPluginSettings {
 	enableThinking: boolean;
 	aiBaseUrl: string;
 	aiModel: string;
+	/** 企业内网网关常用私有 CA，Node 不读系统证书库，需要显式关闭校验 */
+	disableTlsVerify: boolean;
 	availableModels: string[];
 	customPrompts: string[];
 	
@@ -51,6 +53,7 @@ export const DEFAULT_SETTINGS: MyPluginSettings = {
 	enableThinking: false,
 	aiBaseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions',
 	aiModel: 'deepseek-v4-flash',
+	disableTlsVerify: false,
 	availableModels: [
 		"qwen3.7-max-2026-05-17",
 		"qwen3.7-max-preview",
@@ -155,7 +158,7 @@ export class SampleSettingTab extends PluginSettingTab {
 
 		new Setting(containerEl)
 			.setName('API base URL')
-			.setDesc('兼容 OpenAI Chat Completions 接口的完整请求地址。默认使用阿里云 DashScope。')
+			.setDesc('兼容 OpenAI Chat Completions 接口的地址。可填 base URL（如 https://xxx/v1），插件会自动补全 /chat/completions；也可直接填完整请求地址。默认使用阿里云 DashScope。')
 			.addText(text => {
 				text.inputEl.addClass('cbf-wide-input');
 				text
@@ -166,6 +169,16 @@ export class SampleSettingTab extends PluginSettingTab {
 						await this.plugin.saveSettings();
 					});
 			});
+
+		new Setting(containerEl)
+			.setName('跳过 TLS 证书校验')
+			.setDesc('企业内网网关使用私有 CA 时，桌面的 Node 请求会报 "unable to verify the first certificate"。开启后不再校验证书，仅建议在受信任的内网环境使用。')
+			.addToggle(toggle => toggle
+				.setValue(this.plugin.settings.disableTlsVerify ?? false)
+				.onChange(async (value) => {
+					this.plugin.settings.disableTlsVerify = value;
+					await this.plugin.saveSettings();
+				}));
 
 		new Setting(containerEl)
 			.setName('Model name')

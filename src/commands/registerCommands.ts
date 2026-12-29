@@ -467,7 +467,8 @@ export function registerPluginCommands(plugin: CommandHost): void {
 				plugin.settings.savedSystemPrompts?.find((prompt) => prompt.id === plugin.settings.activeSystemPromptId)?.content || plugin.settings.systemPromptTemplate,
 				plugin.settings.savedSoulPrompts?.find((prompt) => prompt.id === plugin.settings.activeSoulPromptId)?.content || "",
 				plugin.memoryManager.getConversationHistory(),
-				plugin.memoryManager.buildMemoryContext()
+				plugin.memoryManager.buildMemoryContext(),
+				plugin.settings.disableTlsVerify
 			);
 		},
 	});

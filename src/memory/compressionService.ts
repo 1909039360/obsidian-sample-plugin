@@ -1,8 +1,9 @@
-import type { App } from 'obsidian';
+import { requestUrl, type App } from 'obsidian';
 import { ConversationTurn, LongTermMemoryEntry, LongTermMemoryTag } from './types';
 import { FileSystemAdapter } from './fileSystemAdapter';
 import { MyPluginSettings } from '../settings';
 import { appendAILog } from './aiLogger';
+import { AiHttpError, resolveChatEndpoint, shouldOmitModelField } from '../aiTransport';
 
 // ── Prompts ────────────────────────────────────────────────────────────────
 
@@ -49,24 +50,31 @@ async function callAIOnce(
 	];
 
 	try {
-		const response = await window.fetch(baseUrl, {
+		// 用 requestUrl 而不是 window.fetch：企业网关通常不响应 CORS 预检，fetch 会直接 Failed to fetch。
+		const endpoint = resolveChatEndpoint(baseUrl);
+		const requestBody: Record<string, unknown> = {
+			messages: requestMessages,
+			stream: false,
+		};
+		if (!shouldOmitModelField(endpoint)) {
+			requestBody.model = model;
+		}
+		const response = await requestUrl({
+			url: endpoint,
 			method: 'POST',
 			headers: {
 				'Content-Type': 'application/json',
 				'Authorization': `Bearer ${apiKey}`,
 			},
-			body: JSON.stringify({
-				model,
-				messages: requestMessages,
-				stream: false,
-			}),
+			body: JSON.stringify(requestBody),
+			throw: false,
 		});
 
-		if (!response.ok) {
-			throw new Error(`AI API error: ${response.status} ${response.statusText}`);
+		if (response.status < 200 || response.status >= 300) {
+			throw new AiHttpError(response.status, response.text.slice(0, 2000));
 		}
 
-		const data = await response.json() as { choices?: Array<{ message?: { content?: string } }> };
+		const data = response.json as { choices?: Array<{ message?: { content?: string } }> };
 		const content = data.choices?.[0]?.message?.content?.trim() ?? '';
 		await appendAILog(app, {
 			source,

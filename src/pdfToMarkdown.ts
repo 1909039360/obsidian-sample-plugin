@@ -1,5 +1,6 @@
 ﻿import { Notice, TFile, normalizePath, requestUrl } from 'obsidian';
 import type MyPlugin from './main';
+import { resolveChatEndpoint, shouldOmitModelField } from './aiTransport';
 
 const PADDLE_OCR_JOB_URL = "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs";
 const PADDLE_OCR_MODEL = "PaddleOCR-VL-1.5";
@@ -218,21 +219,25 @@ ${headingList}
 [{"index": 1, "level": 1}, {"index": 2, "level": 2}, ...]`;
 
 try {
-const response = await requestUrl({
-url: settings.aiBaseUrl?.trim() || 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions',
-method: 'POST',
-headers: {
-'Content-Type': 'application/json',
-'Authorization': `Bearer ${settings.dashScopeApiKey}`,
-},
-body: JSON.stringify({
-model: settings.aiModel?.trim() || 'deepseek-v4-flash',
+const endpoint = resolveChatEndpoint(settings.aiBaseUrl?.trim() || 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions');
+const requestBody: Record<string, unknown> = {
 messages: [
 { role: 'system', content: systemPrompt },
 { role: 'user', content: userPrompt },
 ],
 stream: false,
-}),
+};
+if (!shouldOmitModelField(endpoint)) {
+requestBody.model = settings.aiModel?.trim() || 'deepseek-v4-flash';
+}
+const response = await requestUrl({
+url: endpoint,
+method: 'POST',
+headers: {
+'Content-Type': 'application/json',
+'Authorization': `Bearer ${settings.dashScopeApiKey}`,
+},
+body: JSON.stringify(requestBody),
 throw: false,
 });
 
